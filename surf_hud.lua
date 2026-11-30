@@ -15,7 +15,7 @@ local lp = Players.LocalPlayer
 pcall(function() if getgenv and getgenv().__SURFHUD then getgenv().__SURFHUD() end end)
 
 local RED, GREEN = Color3.fromRGB(255, 70, 90), Color3.fromRGB(90, 235, 150)
-local S = { show = true, arrow = true, splits = true, zones = false, pos = "Top", units = "u/s", scale = 100, opac = 30 }
+local S = { show = true, arrow = true, splits = true, zones = false, pos = "Top", units = "u/s", scale = 100, opac = 30, line = "Best", lineLen = 30 }
 local alive = true
 local conns = {}
 
@@ -137,15 +137,87 @@ local function nextStage(cur)
 end
 
 local function drawZones()
-    zonesFolder:ClearAllChildren()
+    for _, c in ipairs(zonesFolder:GetChildren()) do
+        if c.Name == "Zone" then c:Destroy() end
+    end
     if not S.zones then return end
     local function box(part, col)
         if part.Size.Magnitude > 600 then return end
-        mk("BoxHandleAdornment", { Adornee = part, Size = part.Size, Color3 = col, Transparency = 0.78,
+        mk("BoxHandleAdornment", { Name = "Zone", Adornee = part, Size = part.Size, Color3 = col, Transparency = 0.78,
             AlwaysOnTop = true, ZIndex = 1 }, zonesFolder)
     end
     for _, p in pairs(stages) do box(p, RED) end
     if finish then box(finish, GREEN) end
+end
+
+-- ---------- линия маршрута ----------
+local curPts, pool, lastIdx = {}, {}, 1
+local function buildPath()
+    curPts, lastIdx = {}, 1
+    if S.line == "Off" then return end
+    local pb = pbAll[mapKey]
+    if S.line == "Best" and pb and type(pb.path) == "table" and #pb.path >= 6 then
+        for i = 1, #pb.path - 2, 3 do
+            curPts[#curPts + 1] = Vector3.new(pb.path[i], pb.path[i + 1], pb.path[i + 2])
+        end
+        return
+    end
+    for _, n in ipairs(order) do curPts[#curPts + 1] = stages[n].Position end
+    if finish then curPts[#curPts + 1] = finish.Position end
+end
+local function getSeg(i)
+    local a = pool[i]
+    if not a then
+        a = Instance.new("LineHandleAdornment")
+        a.Adornee = workspace.Terrain
+        a.Thickness = 4
+        a.AlwaysOnTop = true
+        a.ZIndex = 2
+        a.Transparency = 0.25
+        a.Color3 = Color3.fromRGB(255, 70, 90)
+        a.Visible = false
+        a.Parent = zonesFolder
+        pool[i] = a
+    end
+    return a
+end
+local function updateLine(pos)
+    local n = #curPts
+    if n < 2 or S.line == "Off" then
+        for _, a in ipairs(pool) do a.Visible = false end
+        return
+    end
+    -- ближайшая точка (окно вокруг прошлой позиции, потом полный поиск)
+    local best, bd = lastIdx, math.huge
+    local from, to = math.max(1, lastIdx - 15), math.min(n, lastIdx + 40)
+    for i = from, to do
+        local d = (curPts[i] - pos).Magnitude
+        if d < bd then best, bd = i, d end
+    end
+    if bd > 120 then
+        for i = 1, n do
+            local d = (curPts[i] - pos).Magnitude
+            if d < bd then best, bd = i, d end
+        end
+    end
+    lastIdx = best
+    local shown = 0
+    for k = 0, S.lineLen - 1 do
+        local i = best + k
+        if i >= n then break end
+        local a, b = curPts[i], curPts[i + 1]
+        local seg = getSeg(k + 1)
+        local len = (b - a).Magnitude
+        if len > 0.01 then
+            seg.CFrame = CFrame.lookAt(a, b)
+            seg.Length = len
+            seg.Visible = true
+            shown = k + 1
+        else
+            seg.Visible = false
+        end
+    end
+    for i = shown + 1, #pool do pool[i].Visible = false end
 end
 
 -- ---------- состояние забега ----------
@@ -154,12 +226,14 @@ local cur, t0, total = 0, 0, 0
 local splitsCur, lastDelta, lastDeltaStage = {}, nil, nil
 local peak, gain, lastSpd = 0, 0, 0
 local vel, lastPos = Vector3.zero, nil
+local runPath, lastRec = {}, 0
 
 local function resetRun()
     running, armed, finished = false, false, false
     cur, t0, total = 0, 0, 0
     splitsCur, lastDelta, lastDeltaStage = {}, nil, nil
     peak = 0
+    runPath, lastRec = {}, 0
 end
 
 local function fmt(t)
@@ -206,8 +280,18 @@ local function onFinish()
     if not pb or not pb.total or total < pb.total then
         local sp = {}
         for n, tt in pairs(splitsCur) do sp[tostring(n)] = tt end
-        pbAll[mapKey] = { total = total, splits = sp }
+        local flat, last = {}, nil
+        for _, v in ipairs(runPath) do
+            if not last or (v - last).Magnitude >= 20 then
+                flat[#flat + 1] = math.floor(v.X * 10 + 0.5) / 10
+                flat[#flat + 1] = math.floor(v.Y * 10 + 0.5) / 10
+                flat[#flat + 1] = math.floor(v.Z * 10 + 0.5) / 10
+                last = v
+            end
+        end
+        pbAll[mapKey] = { total = total, splits = sp, path = flat }
         savePB()
+        buildPath()
     end
 end
 
@@ -263,12 +347,17 @@ conns[#conns + 1] = RunService.RenderStepped:Connect(function(dt)
             if hit(finish) and cur >= order[#order] then onFinish() end
         end
     end
+    if running and os.clock() - lastRec >= 0.1 then
+        lastRec = os.clock()
+        runPath[#runPath + 1] = pos
+    end
     lastPos = pos
 
     -- UI обновляем ~15 раз в секунду
     acc = acc + dt
     if acc < 0.066 then return end
     acc = 0
+    updateLine(pos)
 
     local m = (S.units == "u/s") and UPS or 1
     speedLbl.Text = string.format("%d  <font size='12'>%s</font>", math.floor(spd * m + 0.5), S.units)
@@ -352,6 +441,7 @@ task.spawn(function()
             scan()
             resetRun()
             drawZones()
+            buildPath()
         end
         task.wait(0.75)
     end
@@ -376,6 +466,10 @@ gStyle:create_slider("hud_scale", { title = "Scale", minimum = 60, maximum = 160
     callback = function(v) S.scale = v applyLayout() end })
 gStyle:create_slider("hud_opac", { title = "Transparency", minimum = 0, maximum = 90, default = 30, rounding = true,
     callback = function(v) S.opac = v applyLayout() end })
+gStyle:create_dropdown("hud_line", { title = "Route line", options = { "Best", "Stages", "Off" }, default = "Best",
+    callback = function(v) S.line = v buildPath() end })
+gStyle:create_slider("hud_linelen", { title = "Line length", minimum = 5, maximum = 60, default = 30, rounding = true,
+    callback = function(v) S.lineLen = v end })
 gStyle:create_button({ title = "Reset run", callback = function(btn) resetRun() btn:flash("Done") end })
 gStyle:create_button({ title = "Reset PB (map)", callback = function(btn)
     pbAll[mapKey] = nil savePB() lastDelta = nil btn:flash("Cleared")
@@ -390,7 +484,7 @@ local gDbg = tabInfo:create_group("Debug", "right")
 gDbg:create_button({ title = "Copy game Config", callback = function(btn)
     if setclipboard and #cfgKeys > 0 then setclipboard(table.concat(cfgKeys, "\n")) btn:flash("Copied") else btn:flash("No config") end
 end })
-gDbg:create_button({ title = "Rescan map", callback = function(btn) scan() drawZones() btn:flash(#order .. " stages") end })
+gDbg:create_button({ title = "Rescan map", callback = function(btn) scan() drawZones() buildPath() btn:flash(#order .. " stages") end })
 
 local function cleanup()
     alive = false
